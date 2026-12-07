@@ -75,9 +75,11 @@ def fingerprint(poly: dict, kalshi: dict, model: str, prompt_version: str) -> st
 
 
 def _valid_entry(entry) -> bool:
+    pol = entry.get("polarity", 1) if isinstance(entry, dict) else None
     return (isinstance(entry, dict)
             and isinstance(entry.get("fp"), str)
             and isinstance(entry.get("match"), bool)
+            and type(pol) is int and pol in (1, -1)
             and isinstance(entry.get("confidence"), (int, float))
             and isinstance(entry.get("ts"), (int, float)))
 
@@ -123,7 +125,9 @@ class VerifyCache:
                 if current is None or entry["ts"] > current["ts"]:
                     self.entries[key] = {
                         "fp": entry["fp"], "match": entry["match"],
+                        "polarity": entry.get("polarity", 1),
                         "confidence": float(entry["confidence"]),
+                        "reason": str(entry.get("reason") or "")[:200],
                         "shared": [str(w) for w in (entry.get("shared") or [])][:12],
                         "ts": float(entry["ts"]),
                     }
@@ -142,11 +146,15 @@ class VerifyCache:
             return None
         return entry
 
-    def put(self, poly: dict, kalshi: dict, match: bool, confidence: float, shared=()):
+    def put(self, poly: dict, kalshi: dict, match: bool, confidence: float, shared=(),
+            polarity: int = 1, reason: str = ""):
+        pol = -1 if polarity == -1 else 1
         with self._lock:
             self.entries[pair_key(poly, kalshi)] = {
                 "fp": fingerprint(poly, kalshi, self.model, self.prompt_version),
-                "match": bool(match), "confidence": float(confidence),
+                "match": bool(match), "polarity": pol,
+                "confidence": float(confidence),
+                "reason": str(reason or "")[:200],
                 "shared": sorted(str(w) for w in shared)[:12],
                 "ts": time.time(),
             }

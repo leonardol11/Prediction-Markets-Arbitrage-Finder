@@ -43,7 +43,7 @@ app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024
 
 MAX_INFLATED_BYTES = 256 * 1024 * 1024
 REPRICED_SHEETS = ("arbitrage", "verified", "matches")
-CONTEXT_VERSION = 3
+CONTEXT_VERSION = 4
 
 
 def _scan_time_limit() -> float:
@@ -124,8 +124,10 @@ def _serialize_context(result: ScanResult) -> dict:
                 for p, k, shared, score in rows]
 
     matches, verified = pairs(result.matches), pairs(result.verified)
-    # Each match's LLM verdict, so a refresh can still label the rows.
+    # Each match's LLM verdict, so a refresh can still label and price the rows.
     status = [result.pair_status.get(pair_id(p, k), "") for p, k, _s, _c in result.matches]
+    polarity = [result.pair_polarity.get(pair_id(p, k), 1) for p, k, _s, _c in result.matches]
+    reason = [result.pair_reason.get(pair_id(p, k), "") for p, k, _s, _c in result.matches]
     matched_poly = [add(m, poly, p_ix) for m in result.matched_poly]
     matched_kalshi = [add(m, kalshi, k_ix) for m in result.matched_kalshi]
     live_kalshi = (None if result.live_kalshi is None
@@ -146,6 +148,7 @@ def _serialize_context(result: ScanResult) -> dict:
         "poly": poly, "kalshi": kalshi,
         "poly_count": len(result.poly), "kalshi_count": len(result.kalshi),
         "matches": matches, "verified": verified, "status": status,
+        "polarity": polarity, "reason": reason,
         "matched_poly": matched_poly, "matched_kalshi": matched_kalshi,
         "live_kalshi": live_kalshi,
         "started_at": result.started_at.isoformat(),
@@ -198,6 +201,12 @@ def _restore_context(data):
         for (p, k, _s, _c), verdict in zip(result.matches, data["status"]):
             if verdict in ("verified", "rejected"):
                 result.pair_status[pair_id(p, k)] = verdict
+        for (p, k, _s, _c), pol in zip(result.matches, data.get("polarity") or []):
+            if type(pol) is int and pol in (1, -1):
+                result.pair_polarity[pair_id(p, k)] = pol
+        for (p, k, _s, _c), note in zip(result.matches, data.get("reason") or []):
+            if isinstance(note, str) and note:
+                result.pair_reason[pair_id(p, k)] = note
         result.started_at = datetime.fromisoformat(data["started_at"])
         result.finished_at = datetime.fromisoformat(data["finished_at"])
         stamp = data.get("prices_updated_at")

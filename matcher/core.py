@@ -899,13 +899,13 @@ def find_matches(poly_markets, kalshi_markets, cfg: ScanConfig, rep: Reporter) -
 # both markets' resolution rules. A pair is verified only by the strict pass.
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
-VERIFY_PROMPT_VERSION = "4"      # bump when the prompts change: it voids the cache
+VERIFY_PROMPT_VERSION = "5"      # bump when the prompts change: it voids the cache
 GROQ_ASSUMED_TPM = 6000          # until the first response reports the real limit
 GROQ_BACKOFF_BASE = 2.0          # seconds; doubles on each rate-limit retry
 GROQ_BACKOFF_MAX = 60.0
 LLM_HARD_CAP_SECONDS = 900.0     # ceiling when no budget is set
 SCREEN_BATCH_PAIRS = 24          # pairs per title-screen request, and per slice
-POLY_RULES_CLIP, KALSHI_RULES_CLIP, KALSHI_EXTRA_CLIP = 420, 320, 200
+POLY_RULES_CLIP, KALSHI_RULES_CLIP, KALSHI_EXTRA_CLIP = 700, 500, 260
 
 
 def pair_id(poly, kalshi):
@@ -915,6 +915,21 @@ def pair_id(poly, kalshi):
 def _clip(text, limit: int) -> str:
     text = " ".join(str(text or "").split())
     return text if len(text) <= limit else text[:limit].rsplit(" ", 1)[0] + " …"
+
+
+def _clip_head_tail(text, limit: int) -> str:
+    """Keep both the opening resolution criteria and closing exception/void clauses."""
+    text = " ".join(str(text or "").split())
+    if len(text) <= limit:
+        return text
+    sep = " … "
+    budget = limit - len(sep)
+    head_max = int(budget * 0.6)
+    tail_max = budget - head_max
+    head = text[:head_max].rsplit(" ", 1)[0] if " " in text[:head_max] else text[:head_max]
+    tail_raw = text[-tail_max:]
+    tail = tail_raw.split(" ", 1)[1] if " " in tail_raw else tail_raw
+    return f"{head}{sep}{tail}"
 
 
 def _screen_block(i, poly, kalshi) -> str:
@@ -931,16 +946,16 @@ def _strict_block(i, poly, kalshi) -> str:
         f"  Polymarket question: {poly_match_text(poly)}",
         f"  Polymarket outcomes: {outcomes} (the first one is the YES side)",
         f"  Polymarket end date: {(poly.get('endDate') or 'unknown')[:16]}",
-        f"  Polymarket rules: {_clip(poly.get('description'), POLY_RULES_CLIP) or 'not given'}",
+        f"  Polymarket rules: {_clip_head_tail(poly.get('description'), POLY_RULES_CLIP) or 'not given'}",
     ]
     if poly.get("resolutionSource"):
         lines.append(f"  Polymarket source: {_clip(poly['resolutionSource'], 120)}")
     lines += [
         f"  Kalshi market: {kalshi_title(kalshi)}",
         f"  Kalshi closes: {(kalshi.get('close_time') or 'unknown')[:16]}",
-        f"  Kalshi rules: {_clip(kalshi.get('rules_primary'), KALSHI_RULES_CLIP) or 'not given'}",
+        f"  Kalshi rules: {_clip_head_tail(kalshi.get('rules_primary'), KALSHI_RULES_CLIP) or 'not given'}",
     ]
-    extra = _clip(kalshi.get("rules_secondary"), KALSHI_EXTRA_CLIP)
+    extra = _clip_head_tail(kalshi.get("rules_secondary"), KALSHI_EXTRA_CLIP)
     if extra:
         lines.append(f"  Kalshi also: {extra}")
     return "\n".join(lines)
@@ -954,41 +969,43 @@ _SCREEN_PROMPT = (
     "Set match=false when the pair has conflicting numbers or thresholds, "
     "different people, teams, countries or assets, clearly different dates or "
     "deadlines, or asks fundamentally different things. Set match=true when "
-    "the two could plausibly be the same bet; a later, stricter check reads "
-    "the full rules. A year stated in one title and omitted in the other is "
-    "not a conflict.\n\n"
-    "Return ONLY a JSON array (no markdown fences, no explanation) with one "
-    "element for EVERY pair:\n"
-    '{{"pair_index": <int>, "match": <true|false>}}'
+    "the two could plausibly be the same bet (including inverse phrasing); a "
+    "later, stricter check reads the full rules. A year stated in one title "
+    "and omitted in the other is not a conflict.\n\n"
+    "Return ONLY a JSON object (no markdown fences, no explanation) with a "
+    "'results' array containing one element for EVERY pair:\n"
+    '{{"results": [{{"pair_index": <int>, "match": <true|false>}}]}}'
 )
 
 _STRICT_PROMPT = (
     "You are a prediction-market analyst checking whether pairs of markets on "
-    "Polymarket and Kalshi are the SAME bet. Money is traded on your answer: "
-    "buying YES on one venue and NO on the other is only risk-free if both "
-    "markets always resolve the same way.\n\n"
+    "Polymarket and Kalshi are the SAME bet (either identical or exact logical "
+    "complements). Money is traded on your answer: an arbitrage is only "
+    "risk-free if exactly one leg always pays out at resolution.\n\n"
     "{pairs}\n\n"
-    "For each pair, set match=true ONLY if Polymarket's YES side and Kalshi's "
-    "YES always resolve identically. Set match=false if any of these differ:\n"
+    "For each pair, set match=true ONLY if Polymarket YES and Kalshi YES "
+    "always resolve identically (polarity=1) OR always resolve as exact "
+    "opposites so Polymarket YES == Kalshi NO with no tie/push gap "
+    "(polarity=-1). Set match=false if any of these differ:\n"
     "- the event, or the person, team, company, country or asset it is about;\n"
     "- a number, threshold, strike or range;\n"
     "- the deadline or the measurement time or window. 'On' a date is not "
     "'by' a date, 'reaches at any time' is not 'is above at a set time', and "
     "a price read at a different time of day is a different bet;\n"
     "- the settlement source or method, when that could change the result;\n"
-    "- the direction: if Polymarket YES corresponds to Kalshi NO, that is "
-    "match=false;\n"
     "- the scope: one market is only a part or a superset of the other, or "
     "one asks who is FIRST or NEXT among several candidates while the other "
     "asks about one candidate alone.\n"
-    "Different wording is fine when the resolution is identical, and a year "
-    "stated on one side and implied on the other is fine. If the rules shown "
-    "are not enough to be sure, set match=false.\n\n"
-    "Return ONLY a JSON array (no markdown fences, no explanation) with one "
-    "element for EVERY pair:\n"
-    '{{"pair_index": <int>, "match": <true|false>, '
-    '"confidence": <float 0-1 that they are the same bet>, '
-    '"shared_keywords": [<strings>]}}'
+    "Different wording is fine when the resolution is identical (or an exact "
+    "complement), and a year stated on one side and implied on the other is "
+    "fine. If the rules shown are not enough to be sure, set match=false.\n\n"
+    "Return ONLY a JSON object (no markdown fences, no explanation) with a "
+    "'results' array containing one element for EVERY pair:\n"
+    '{{"results": [{{"pair_index": <int>, "match": <true|false>, '
+    '"polarity": <1 or -1>, '
+    '"confidence": <float 0-1 that they are the same/inverse bet>, '
+    '"reason": "<one short sentence on resolution alignment or risk>", '
+    '"shared_keywords": [<strings>]}}]}}'
 )
 
 
@@ -1104,20 +1121,24 @@ def _groq_json(prompt: str, cost: int, cfg: ScanConfig, rep: Reporter,
     None means "no answer". Callers must leave those pairs unverified; a
     timeout, an error or a rate limit is never read as a match.
     """
+    use_json_mode = True
     for attempt in range(max_attempts):
         reserved = limiter.acquire(cost, rep, deadline)
         if not reserved:
             return None
         backoff = min(GROQ_BACKOFF_MAX, GROQ_BACKOFF_BASE * 2 ** attempt)
         backoff += random.uniform(0, backoff * 0.25)          # jitter
+        payload = {"model": cfg.groq_model, "temperature": 0,
+                   "reasoning_effort": "low", "include_reasoning": False,
+                   "messages": [{"role": "user", "content": prompt}]}
+        if use_json_mode:
+            payload["response_format"] = {"type": "json_object"}
         try:
             r = requests.post(
                 GROQ_URL,
                 headers={"Authorization": f"Bearer {cfg.groq_api_key}",
                          "Content-Type": "application/json"},
-                json={"model": cfg.groq_model, "temperature": 0,
-                      "reasoning_effort": "low", "include_reasoning": False,
-                      "messages": [{"role": "user", "content": prompt}]},
+                json=payload,
                 timeout=60,
             )
         except requests.RequestException as exc:
@@ -1154,6 +1175,11 @@ def _groq_json(prompt: str, cost: int, cfg: ScanConfig, rep: Reporter,
                     f"attempt {attempt + 1}/{max_attempts}")
             if attempt < max_attempts - 1:
                 _sleep(rep, backoff)
+            continue
+        if r.status_code == 400 and use_json_mode and (
+                "response_format" in (r.text or "").lower()
+                or "json_object" in (r.text or "").lower()):
+            use_json_mode = False
             continue
         if r.status_code >= 400:
             rep.log(f"    ⚠ Groq rejected the request (HTTP {r.status_code}): "
@@ -1221,11 +1247,17 @@ def _judge(pairs, strict: bool, cfg: ScanConfig, rep: Reporter,
             idx, match = row.get("pair_index"), row.get("match")
             if type(idx) is not int or not 0 <= idx < len(batch) or type(match) is not bool:
                 continue
+            pol = row.get("polarity", 1)
+            if type(pol) is not int or pol not in (1, -1):
+                continue
             p, k = batch[idx][0], batch[idx][1]
             keywords = row.get("shared_keywords")
+            reason = row.get("reason")
             verdicts[pair_id(p, k)] = {
                 "match": match,
+                "polarity": pol,
                 "confidence": min(1.0, max(0.0, _num(row.get("confidence"), 0.0))),
+                "reason": _clip(reason, 200) if isinstance(reason, str) else "",
                 "shared": {str(w) for w in keywords} if isinstance(keywords, list) else set(),
             }
         return verdicts
@@ -1274,7 +1306,8 @@ def verify_matches_with_llm(direct: list, screened: list, cfg: ScanConfig,
         with lock:
             for key, verdict in screened.items():
                 if not verdict["match"]:
-                    verdicts[key] = {"match": False, "confidence": 0.0, "shared": set()}
+                    verdicts[key] = {"match": False, "polarity": 1, "confidence": 0.0,
+                                     "reason": "", "shared": set()}
             verdicts.update(strict)
             counts["screened"] += len(screened)
             counts["passed"] += len(survivors)
@@ -1446,27 +1479,35 @@ def _direction_quote(poly, kalshi, p_side, p_levels, k_side, k_levels):
     }
 
 
-def pair_quotes(poly, kalshi, pbook, kbook, cfg: ScanConfig, now: float = None) -> list:
-    """Both ways to trade a pair, priced from live books (zero, one or two quotes)."""
+def pair_quotes(poly, kalshi, pbook, kbook, cfg: ScanConfig, now: float = None,
+                polarity: int = 1) -> list:
+    """Both ways to trade a pair, priced from live books (zero, one or two quotes).
+
+    `polarity=1` means Poly YES == Kalshi YES (buy opposite sides).
+    `polarity=-1` means Poly YES == Kalshi NO (buy same-named sides).
+    """
     if not pbook or not kbook:
         return []
     now = time.time() if now is None else now
     age = max(0.0, now - min(pbook.get("ts", now), kbook.get("ts", now)))
+    sides = (("yes", "yes"), ("no", "no")) if polarity == -1 else (("yes", "no"), ("no", "yes"))
     quotes = []
-    for p_side, k_side in (("yes", "no"), ("no", "yes")):
+    for p_side, k_side in sides:
         quote = _direction_quote(poly, kalshi, p_side.upper(), pbook.get(p_side),
                                  k_side.upper(), kbook.get(k_side))
         if quote:
             quote["age"] = age
             quote["stale"] = age > cfg.stale_quote_seconds
+            quote["polarity"] = -1 if polarity == -1 else 1
             quote["poly_book"], quote["kalshi_book"] = pbook, kbook
             quotes.append(quote)
     return quotes
 
 
-def best_quote(poly, kalshi, pbook, kbook, cfg: ScanConfig, now: float = None):
+def best_quote(poly, kalshi, pbook, kbook, cfg: ScanConfig, now: float = None,
+               polarity: int = 1):
     """The better of a pair's two directions, or None if it cannot be priced."""
-    quotes = pair_quotes(poly, kalshi, pbook, kbook, cfg, now)
+    quotes = pair_quotes(poly, kalshi, pbook, kbook, cfg, now, polarity=polarity)
     return max(quotes, key=lambda q: q["margin"]) if quotes else None
 
 
@@ -1484,17 +1525,20 @@ def quote_state(quote, cfg: ScanConfig) -> str:
 
 
 def find_arbitrage(matches, poly_markets, kalshi_markets,
-                   poly_ob, kalshi_ob, cfg: ScanConfig, rep: Reporter) -> list:
+                   poly_ob, kalshi_ob, cfg: ScanConfig, rep: Reporter,
+                   pair_polarity=None, pair_reason=None) -> list:
     """Live cross-platform arbitrage among `matches`, from order books only.
 
     Pass verified pairs: every pair given here can come back as an arb. A pair
-    is one when YES on one venue plus NO on the other, plus both venues' taker
-    fees, costs < $1.00 across the size that can actually be filled, since
-    exactly one of the two legs pays out $1.00 at resolution. Stale quotes and
-    sizes too small to trade are counted but never returned.
+    is one when the two complementary legs plus both venues' taker fees cost
+    < $1.00 across the size that can actually be filled, since exactly one leg
+    pays out $1.00 at resolution. Stale quotes and sizes too small to trade are
+    counted but never returned.
     """
     p_ix = {id(m): i for i, m in enumerate(poly_markets)}
     k_ix = {id(m): i for i, m in enumerate(kalshi_markets)}
+    polarities = pair_polarity or {}
+    reasons = pair_reason or {}
     now_dt, now = datetime.now(timezone.utc), time.time()
     arbs, fee_killed, stale, small = [], 0, 0, 0
 
@@ -1502,8 +1546,10 @@ def find_arbitrage(matches, poly_markets, kalshi_markets,
         pi, ki = p_ix.get(id(poly)), k_ix.get(id(kalshi))
         if pi is None or ki is None:
             continue
+        key = pair_id(poly, kalshi)
+        pol = polarities.get(key, 1)
         for quote in pair_quotes(poly, kalshi, poly_ob.get(pi), kalshi_ob.get(ki),
-                                 cfg, now):
+                                 cfg, now, polarity=pol):
             if quote["top_gross"] <= 0:
                 continue
             if quote["margin"] <= 0 or (not quote["max_contracts"] and not quote.get("below_one_contract")):
@@ -1519,7 +1565,8 @@ def find_arbitrage(matches, poly_markets, kalshi_markets,
                 continue
             days = pair_days(poly, kalshi, now_dt)
             quote.update(days=days, apr=annualized_return(quote["roi"], days),
-                         shared=shared, match_score=score)
+                         shared=shared, match_score=score,
+                         reason=reasons.get(key, ""))
             arbs.append(quote)
 
     # Rank by annualized return so a quick 2% beats a 3% locked up for months.
@@ -1563,6 +1610,8 @@ class ScanResult:
         self.matched_kalshi = []
         self.live_kalshi = None      # Kalshi markets a refresh re-quotes (None = all)
         self.pair_status = {}        # pair_id -> "verified" | "rejected"; absent = unverified
+        self.pair_polarity = {}      # pair_id -> 1 (same) | -1 (inverted); absent = 1
+        self.pair_reason = {}        # pair_id -> short LLM note
         self.verify_cache = {}       # cache entries for this scan's pairs
         self.timings = {}            # seconds per stage
         self.llm_stats = {}
@@ -1644,7 +1693,9 @@ def run_scan(cfg: ScanConfig, rep: Reporter = None) -> ScanResult:
         entry = cache.get(p, k)
         if entry:
             verdicts[pair_id(p, k)] = {"match": entry["match"],
+                                       "polarity": entry.get("polarity", 1),
                                        "confidence": entry["confidence"],
+                                       "reason": entry.get("reason", ""),
                                        "shared": set(entry.get("shared") or [])}
     cache_hits = len(verdicts)
 
@@ -1680,7 +1731,9 @@ def run_scan(cfg: ScanConfig, rep: Reporter = None) -> ScanResult:
     for p, k, _s, _c in res.matches:
         ki = k_ix[id(k)]
         kbook = res.kalshi_ob.get(ki) or kalshi_listed_book(k, listed_at)
-        quote = best_quote(p, k, res.poly_ob.get(p_ix[id(p)]), kbook, cfg)
+        v = verdicts.get(pair_id(p, k))
+        pol = v["polarity"] if v and v.get("polarity") in (1, -1) else 1
+        quote = best_quote(p, k, res.poly_ob.get(p_ix[id(p)]), kbook, cfg, polarity=pol)
         prelim[pair_id(p, k)] = quote["margin"] if quote else None
     edges = [e for e in prelim.values() if e is not None]
     rep.log(f"  Preliminary net edge after fees: {sum(1 for e in edges if e > 0)} pairs "
@@ -1719,7 +1772,8 @@ def run_scan(cfg: ScanConfig, rep: Reporter = None) -> ScanResult:
     by_id = {pair_id(m[0], m[1]): m for m in res.matches}
     for key, verdict in fresh.items():
         p, k = by_id[key][0], by_id[key][1]
-        cache.put(p, k, verdict["match"], verdict["confidence"], verdict["shared"])
+        cache.put(p, k, verdict["match"], verdict["confidence"], verdict["shared"],
+                  polarity=verdict.get("polarity", 1), reason=verdict.get("reason", ""))
     verdicts.update(fresh)
     saved = cache.save()
     res.verify_cache = cache.export((m[0], m[1]) for m in res.matches)
@@ -1729,10 +1783,13 @@ def run_scan(cfg: ScanConfig, rep: Reporter = None) -> ScanResult:
         key = pair_id(p, k)
         if key not in verdicts:
             continue
+        v = verdicts[key]
+        if v.get("reason"):
+            res.pair_reason[key] = v["reason"]
         if is_verified(p, k):
             res.pair_status[key] = "verified"
-            res.verified.append((p, k, verdicts[key]["shared"] or shared,
-                                 verdicts[key]["confidence"]))
+            res.pair_polarity[key] = -1 if v.get("polarity") == -1 else 1
+            res.verified.append((p, k, v["shared"] or shared, v["confidence"]))
         else:
             res.pair_status[key] = "rejected"
     res.verified.sort(key=lambda x: x[3], reverse=True)
@@ -1776,7 +1833,9 @@ def run_scan(cfg: ScanConfig, rep: Reporter = None) -> ScanResult:
         res.prices_updated_at = datetime.now(timezone.utc)
     res.live_kalshi = [res.matched_kalshi[j] for j in verified_k]
     res.arbs = find_arbitrage(res.verified, res.matched_poly, res.matched_kalshi,
-                              res.poly_ob, res.kalshi_ob, cfg, rep)
+                              res.poly_ob, res.kalshi_ob, cfg, rep,
+                              pair_polarity=res.pair_polarity,
+                              pair_reason=res.pair_reason)
     stage_done("confirm", t)
 
     res.finished_at = datetime.now(timezone.utc)
@@ -1812,5 +1871,6 @@ def refresh_scan(result: ScanResult, rep: Reporter = None) -> ScanResult:
     refreshed.prices_updated_at = datetime.now(timezone.utc)
     refreshed.arbs = find_arbitrage(
         result.verified, result.matched_poly, result.matched_kalshi,
-        refreshed.poly_ob, refreshed.kalshi_ob, result.config, rep)
+        refreshed.poly_ob, refreshed.kalshi_ob, result.config, rep,
+        pair_polarity=result.pair_polarity, pair_reason=result.pair_reason)
     return refreshed
