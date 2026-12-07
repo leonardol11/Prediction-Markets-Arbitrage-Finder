@@ -28,8 +28,8 @@ MAX_SEED_ENTRIES = 20_000
 
 # Fields that state what each market resolves on. Prices, volumes and other
 # churn are left out on purpose.
-POLY_RULE_FIELDS = ("conditionId", "question", "description", "resolutionSource",
-                    "outcomes", "endDate")
+POLY_RULE_FIELDS = ("conditionId", "question", "groupItemTitle", "description",
+                    "resolutionSource", "outcomes", "endDate")
 KALSHI_RULE_FIELDS = ("ticker", "title", "yes_sub_title", "no_sub_title",
                       "rules_primary", "rules_secondary", "close_time",
                       "can_close_early", "early_close_condition",
@@ -55,9 +55,18 @@ def _norm(value):
     return " ".join(value.split()) if isinstance(value, str) else value
 
 
+def _poly_event_title(poly: dict):
+    events = poly.get("events") or []
+    if events and isinstance(events[0], dict):
+        return _norm(events[0].get("title"))
+    return None
+
+
 def fingerprint(poly: dict, kalshi: dict, model: str, prompt_version: str) -> str:
+    p_fields = {f: _norm(poly.get(f)) for f in POLY_RULE_FIELDS}
+    p_fields["event_title"] = _poly_event_title(poly)
     payload = {
-        "p": {f: _norm(poly.get(f)) for f in POLY_RULE_FIELDS},
+        "p": p_fields,
         "k": {f: _norm(kalshi.get(f)) for f in KALSHI_RULE_FIELDS},
         "model": model, "prompt": prompt_version,
     }
@@ -66,9 +75,11 @@ def fingerprint(poly: dict, kalshi: dict, model: str, prompt_version: str) -> st
 
 
 def _valid_entry(entry) -> bool:
+    pol = entry.get("polarity", 1) if isinstance(entry, dict) else None
     return (isinstance(entry, dict)
             and isinstance(entry.get("fp"), str)
             and isinstance(entry.get("match"), bool)
+            and type(pol) is int and pol in (1, -1)
             and isinstance(entry.get("confidence"), (int, float))
             and isinstance(entry.get("ts"), (int, float)))
 
@@ -114,7 +125,9 @@ class VerifyCache:
                 if current is None or entry["ts"] > current["ts"]:
                     self.entries[key] = {
                         "fp": entry["fp"], "match": entry["match"],
+                        "polarity": entry.get("polarity", 1),
                         "confidence": float(entry["confidence"]),
+                        "reason": str(entry.get("reason") or "")[:200],
                         "shared": [str(w) for w in (entry.get("shared") or [])][:12],
                         "ts": float(entry["ts"]),
                     }
@@ -133,11 +146,15 @@ class VerifyCache:
             return None
         return entry
 
-    def put(self, poly: dict, kalshi: dict, match: bool, confidence: float, shared=()):
+    def put(self, poly: dict, kalshi: dict, match: bool, confidence: float, shared=(),
+            polarity: int = 1, reason: str = ""):
+        pol = -1 if polarity == -1 else 1
         with self._lock:
             self.entries[pair_key(poly, kalshi)] = {
                 "fp": fingerprint(poly, kalshi, self.model, self.prompt_version),
-                "match": bool(match), "confidence": float(confidence),
+                "match": bool(match), "polarity": pol,
+                "confidence": float(confidence),
+                "reason": str(reason or "")[:200],
                 "shared": sorted(str(w) for w in shared)[:12],
                 "ts": time.time(),
             }

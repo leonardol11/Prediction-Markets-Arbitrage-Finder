@@ -144,9 +144,16 @@ def poly_url(market) -> str:
 
 
 def kalshi_url(market) -> str:
-    ticker = market.get("event_ticker") or market.get("ticker") or ""
-    series = ticker.split("-")[0].lower()
-    return f"https://kalshi.com/markets/{series}" if series else "https://kalshi.com"
+    event = (market.get("event_ticker") or "").strip()
+    ticker = (market.get("ticker") or "").strip()
+    target = event or ticker
+    series = (market.get("series_ticker") or (target.split("-")[0] if target else "")).strip().lower()
+    if not series:
+        return "https://kalshi.com"
+    slug = target.lower()
+    if slug and slug != series:
+        return f"https://kalshi.com/markets/{series}/{slug}"
+    return f"https://kalshi.com/markets/{series}"
 
 
 def kalshi_day(market) -> str:
@@ -204,6 +211,7 @@ ARB_COLUMNS = [
     _col("expires", "Resolves", "center", 96, "text"),
     _col("p_vol", "Poly vol", "right", 100, "num"),
     _col("k_vol", "Kalshi vol", "right", 100, "num"),
+    _col("reason", "LLM note", "left", 240, "text"),
 ]
 
 
@@ -235,6 +243,7 @@ def _match_columns(score_label):
         _col("k_no_qty", "No qty", "right", 80, "num"),
         _col("k_vol", "Kalshi vol", "right", 106, "num"),
         _col("shared", "Shared keywords", "left", 260, "text"),
+        _col("reason", "LLM note", "left", 240, "text"),
     ]
 
 
@@ -305,6 +314,7 @@ def _arb_rows(arbs):
             day(expires),
             money(_num(p.get("volume"))),
             money(_num(k.get("volume_fp"))),
+            arb.get("reason") or DASH,
         ])
     return rows
 
@@ -337,15 +347,17 @@ def _match_rows(pairs, result, poly_idx, kalshi_idx, verified_sheet=False):
         p_no_ask, p_no_qty = _ask_cells(pob, "no")
         k_yes_ask, k_yes_qty = _ask_cells(kob, "yes")
         k_no_ask, k_no_qty = _ask_cells(kob, "no")
-        quote = best_quote(p, k, pob, kob, cfg)
+        key = pair_id(p, k)
+        pol = result.pair_polarity.get(key, 1)
+        quote = best_quote(p, k, pob, kob, cfg, polarity=pol)
         # No live Kalshi book (the pair is unverified): judge by the listed quote,
         # for the label only. The Net edge column shows live books and nothing else.
-        listed = None if quote else best_quote(p, k, pob, kalshi_listed_book(k), cfg)
+        listed = None if quote else best_quote(p, k, pob, kalshi_listed_book(k), cfg, polarity=pol)
 
         rows.append([
             i + 1,
             pct(score, 0),
-            _status(result.pair_status.get(pair_id(p, k)), quote_state(quote, cfg),
+            _status(result.pair_status.get(key), quote_state(quote, cfg),
                     verified_sheet, listed),
             pct(quote["margin"], 2) if quote else cell(None, DASH),
             days_cell(pair_days(p, k, now)),
@@ -364,6 +376,7 @@ def _match_rows(pairs, result, poly_idx, kalshi_idx, verified_sheet=False):
             k_yes_ask, k_yes_qty, k_no_ask, k_no_qty,
             money(_num(k.get("volume_fp"))),
             ", ".join(sorted(shared)) if shared else DASH,
+            result.pair_reason.get(key) or DASH,
         ])
     return rows
 
