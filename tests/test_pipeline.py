@@ -15,7 +15,7 @@ from matcher import core
 from matcher.config import ScanConfig
 from matcher.core import (Reporter, best_quote, find_arbitrage, make_book, pair_id,
                           quote_state, run_scan, verify_matches_with_llm)
-from matcher.sheets import build_sheets, build_summary
+from matcher.sheets import build_sheets, build_summary, kalshi_url
 from matcher.verify_cache import VerifyCache
 
 END = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
@@ -116,6 +116,61 @@ class DepthPricingTests(unittest.TestCase):
         q = self.quote([(0.51, 100)], [(0.50, 100)])           # 1¢ short
         self.assertEqual(quote_state(q, ScanConfig(near_margin=0.02)), "near")
         self.assertEqual(quote_state(q, ScanConfig(near_margin=0.005)), "none")
+
+    def test_fractional_polymarket_depth_floors_to_integer_kalshi_contracts(self):
+        # 14.7 shares on Polymarket @ 40¢ vs 100 on Kalshi @ 50¢ (std Kalshi fee).
+        # Kalshi requires whole contracts, so size floors to 14.
+        kalshi = kalshi_market(_fee_multiplier=1)
+        q = self.quote([(0.40, 14.7)], [(0.50, 100)], kalshi=kalshi)
+        self.assertEqual(q["max_contracts"], 14)
+        # Kalshi fee on 14 @ 50¢: 0.07 * 14 * 0.25 = 0.245 → ceil to $0.25.
+        self.assertAlmostEqual(q["b_fee"], 0.25)
+        self.assertAlmostEqual(q["max_profit"], 14 * 0.10 - 0.25)
+        self.assertTrue(q["executable"])
+
+    def test_sub_one_contract_depth_is_not_executable(self):
+        q = self.quote([(0.40, 0.8)], [(0.50, 100)])
+        self.assertIsNone(q["max_contracts"])
+        self.assertFalse(q["executable"])
+
+    def test_polymarket_one_dollar_minimum_notional_enforced(self):
+        # 5 shares @ 10¢ = $0.50 notional (meets orderMinSize=5 but < $1.00).
+        small = self.quote([(0.10, 5)], [(0.80, 100)], poly_market(orderMinSize=5))
+        self.assertGreater(small["margin"], 0)
+        self.assertFalse(small["executable"])
+        self.assertEqual(quote_state(small, ScanConfig()), "small")
+
+        # 10 shares @ 10¢ = $1.00 notional → executable.
+        ok = self.quote([(0.10, 10)], [(0.80, 100)], poly_market(orderMinSize=5))
+        self.assertTrue(ok["executable"])
+        self.assertEqual(quote_state(ok, ScanConfig()), "live")
+
+    def test_multi_level_walk_with_fractional_levels_allocates_exact_integer_contracts(self):
+        # 10.6 @ 40¢ + 5.7 @ 44¢ = 16.3 raw → 16 integer contracts (10.6 @ 40¢ + 5.4 @ 44¢).
+        q = self.quote([(0.40, 10.6), (0.44, 5.7)], [(0.50, 100)])
+        self.assertEqual(q["max_contracts"], 16)
+        expected_p_avg = (10.6 * 0.40 + 5.4 * 0.44) / 16
+        self.assertAlmostEqual(q["a_price"], expected_p_avg)
+        self.assertAlmostEqual(q["max_profit"], 10.6 * 0.10 + 5.4 * 0.06)
+        self.assertEqual(q["levels"], 2)
+
+
+class KalshiUrlTests(unittest.TestCase):
+    def test_deep_links_event_or_ticker_and_falls_back(self):
+        self.assertEqual(
+            kalshi_url({"series_ticker": "KXBTC", "event_ticker": "KXBTC-26DEC31",
+                        "ticker": "KXBTC-26DEC31-T100000"}),
+            "https://kalshi.com/markets/kxbtc/kxbtc-26dec31",
+        )
+        self.assertEqual(
+            kalshi_url({"ticker": "KXFED-26DEC-T425"}),
+            "https://kalshi.com/markets/kxfed/kxfed-26dec-t425",
+        )
+        self.assertEqual(
+            kalshi_url({"series_ticker": "KXBTC"}),
+            "https://kalshi.com/markets/kxbtc",
+        )
+        self.assertEqual(kalshi_url({}), "https://kalshi.com")
 
 
 class LiveArbitrageTests(unittest.TestCase):

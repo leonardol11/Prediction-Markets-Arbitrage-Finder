@@ -16,6 +16,7 @@ render the same progress.
 """
 
 import json
+import math
 import random
 import re
 import threading
@@ -1243,14 +1244,30 @@ def verify_matches_with_llm(direct: list, screened: list, cfg: ScanConfig,
 # Size used to quote fees when a book shows no profitable size.
 FEE_QUOTE_SIZE = 100
 SIZE_EPS = 1e-9
+POLY_MIN_NOTIONAL = 1.0          # Polymarket CLOB $1 minimum marketable order
+
+
+def _trim_fills(fills, target_size: int) -> list:
+    """Trim profitable fills to an exact integer contract count, cheapest first."""
+    if target_size <= 0:
+        return []
+    out, left = [], float(target_size)
+    for q, p, k in fills:
+        if left <= SIZE_EPS:
+            break
+        take = min(q, left)
+        if take > SIZE_EPS:
+            out.append((take, p, k))
+            left -= take
+    return out
 
 
 def _direction_quote(poly, kalshi, p_side, p_levels, k_side, k_levels):
     """Price one way round: buy `p_side` on Polymarket and `k_side` on Kalshi.
 
     Walks both ask ladders together, taking size while one more pair is still
-    worth more than its prices plus fees. The result covers everything that
-    can be filled at a profit, not only the best ask.
+    worth more than its prices plus fees. Kalshi requires whole integer
+    contracts, so total executable size is floored to the nearest integer.
     """
     if not p_levels or not k_levels:
         return None
@@ -1259,14 +1276,14 @@ def _direction_quote(poly, kalshi, p_side, p_levels, k_side, k_levels):
         return (1.0 - p - k - marginal_fee("Polymarket", poly, p)
                 - marginal_fee("Kalshi", kalshi, k))
 
-    fills, i, j = [], 0, 0
+    raw_fills, i, j = [], 0, 0
     p_left, k_left = p_levels[0][1], k_levels[0][1]
     while i < len(p_levels) and j < len(k_levels):
         p, k = p_levels[i][0], k_levels[j][0]
         if unit_edge(p, k) <= 0:
             break
         qty = min(p_left, k_left)
-        fills.append((qty, p, k))
+        raw_fills.append((qty, p, k))
         p_left, k_left = p_left - qty, k_left - qty
         if p_left <= SIZE_EPS:
             i += 1
@@ -1275,14 +1292,17 @@ def _direction_quote(poly, kalshi, p_side, p_levels, k_side, k_levels):
             j += 1
             k_left = k_levels[j][1] if j < len(k_levels) else 0.0
 
+    int_size = int(math.floor(sum(q for q, _p, _k in raw_fills) + SIZE_EPS))
+    fills = _trim_fills(raw_fills, int_size)
+
     (p_best, p_best_size), (k_best, k_best_size) = p_levels[0], k_levels[0]
     if fills:
-        size = sum(q for q, _p, _k in fills)
+        size = int_size
         p_fills = [(q, p) for q, p, _k in fills]
         k_fills = [(q, k) for q, _p, k in fills]
         levels = len({p for _q, p, _k in fills}) + len({k for _q, _p, k in fills}) - 1
     else:                       # nothing fills at a profit: quote the best asks
-        size = min(p_best_size, k_best_size) or FEE_QUOTE_SIZE
+        size = max(1, int(math.floor(min(p_best_size, k_best_size) + SIZE_EPS))) or FEE_QUOTE_SIZE
         p_fills, k_fills, levels = [(size, p_best)], [(size, k_best)], 0
 
     p_fee = order_fee("Polymarket", poly, p_fills)
@@ -1294,6 +1314,7 @@ def _direction_quote(poly, kalshi, p_side, p_levels, k_side, k_levels):
     margin = gross - fees_per_pair
     cost = p_avg + k_avg + fees_per_pair
     min_size = _num(poly.get("orderMinSize"), 0.0)
+    p_notional = size * p_avg
     return {
         "poly": poly, "kalshi": kalshi,
         "a_plat": "Polymarket", "a_side": p_side,
@@ -1313,8 +1334,10 @@ def _direction_quote(poly, kalshi, p_side, p_levels, k_side, k_levels):
         "max_contracts": size if fills else None,
         "max_profit": margin * size if fills else None,
         "min_size": min_size,
-        # Fillable at a profit, and big enough for Polymarket to accept the order.
-        "executable": bool(fills) and margin > 0 and size + SIZE_EPS >= min_size,
+        # Fillable at a profit, whole contracts, and above Polymarket's minimums.
+        "executable": (bool(fills) and margin > 0
+                       and size + SIZE_EPS >= min_size
+                       and p_notional + SIZE_EPS >= POLY_MIN_NOTIONAL),
     }
 
 

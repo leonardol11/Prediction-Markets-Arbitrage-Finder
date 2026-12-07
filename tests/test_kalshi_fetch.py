@@ -1,7 +1,7 @@
 """Kalshi discovery pages events and drops illiquid, closed, and late markets."""
 
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from matcher.config import ScanConfig
@@ -23,16 +23,21 @@ def _market(ticker, volume, close, status="active"):
 
 class KalshiFetchTests(unittest.TestCase):
     def test_keeps_only_liquid_markets_before_the_cutoff(self):
+        now = datetime.now(timezone.utc)
+        soon = (now + timedelta(days=10)).strftime("%Y-%m-%dT00:00:00Z")
+        also_soon = (now + timedelta(days=20)).strftime("%Y-%m-%dT00:00:00Z")
+        late = (now + timedelta(days=200)).strftime("%Y-%m-%dT00:00:00Z")
+        cutoff = now + timedelta(days=60)
         pages = [
             {"events": [{"markets": [
-                _market("KEEP", "30000", "2026-11-01T00:00:00Z"),
-                _market("THIN", "10", "2026-11-01T00:00:00Z"),
-                _market("LATE", "90000", "2027-06-01T00:00:00Z"),
-                _market("SHUT", "90000", "2026-11-01T00:00:00Z", status="closed"),
+                _market("KEEP", "30000", soon),
+                _market("THIN", "10", soon),
+                _market("LATE", "90000", late),
+                _market("SHUT", "90000", soon, status="closed"),
             ]}], "cursor": "next"},
             {"events": [{"markets": [
-                _market("KEEP", "30000", "2026-11-01T00:00:00Z"),
-                _market("ALSO", "40000.5", "2026-11-15T00:00:00Z", status="open"),
+                _market("KEEP", "30000", soon),
+                _market("ALSO", "40000.5", also_soon, status="open"),
             ]}], "cursor": ""},
         ]
         calls = []
@@ -41,8 +46,7 @@ class KalshiFetchTests(unittest.TestCase):
             calls.append((url, params))
             return _Response(pages[len(calls) - 1])
 
-        cfg = ScanConfig(min_volume=25_000, use_llm=False,
-                         cutoff_date=datetime(2026, 12, 1, tzinfo=timezone.utc))
+        cfg = ScanConfig(min_volume=25_000, use_llm=False, cutoff_date=cutoff)
         with patch("matcher.core._kalshi_get", side_effect=fake_get):
             found = fetch_kalshi_markets(cfg, Reporter())
 

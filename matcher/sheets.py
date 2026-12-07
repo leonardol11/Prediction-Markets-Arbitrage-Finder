@@ -144,9 +144,16 @@ def poly_url(market) -> str:
 
 
 def kalshi_url(market) -> str:
-    ticker = market.get("event_ticker") or market.get("ticker") or ""
-    series = ticker.split("-")[0].lower()
-    return f"https://kalshi.com/markets/{series}" if series else "https://kalshi.com"
+    event = (market.get("event_ticker") or "").strip()
+    ticker = (market.get("ticker") or "").strip()
+    target = event or ticker
+    series = (market.get("series_ticker") or (target.split("-")[0] if target else "")).strip().lower()
+    if not series:
+        return "https://kalshi.com"
+    slug = target.lower()
+    if slug and slug != series:
+        return f"https://kalshi.com/markets/{series}/{slug}"
+    return f"https://kalshi.com/markets/{series}"
 
 
 def kalshi_day(market) -> str:
