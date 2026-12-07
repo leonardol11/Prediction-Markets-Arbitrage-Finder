@@ -3,7 +3,7 @@
   "functions": {
     "app.py": {
       "maxDuration": 300,
-      "excludeFiles": "{tests/**,public/**,.cache/**,.gstack/**,**/__pycache__/**,All Markets Matcher.py,cli.py,README.md}"
+      "excludeFiles": "{tests/**,public/**,.cache/**,.gstack/**,.github/**,**/__pycache__/**,cli.py,README.md}"
     }
   }
 }
