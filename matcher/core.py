@@ -630,19 +630,33 @@ _NUM_MULTIPLIERS = {
 }
 _NUM_RE = re.compile(
     r'(?<![A-Za-z0-9.])(\$?)(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)'
-    r'(?:\s*(k|m|b|t|thousand|million|billion|trillion)(?![A-Za-z0-9]))?'
-    r'(?=(?:%|bps\b|\s|[^A-Za-z0-9]|$))',
+    r'(?:(k|m|b|t)(?![A-Za-z0-9])|\s+(thousand|million|billion|trillion)(?![A-Za-z0-9]))?'
+    r'(?:\s*(bps|basis\s+points?)\b)?'
+    r'(?=(?:%|(?:st|nd|rd|th|am|pm)\b|\s|[^A-Za-z0-9]|$))',
+    re.I,
+)
+_YEAR_BEFORE_RE = re.compile(
+    r'(?:\b(?:in|by|of|before|after|during|end\s+of|through|thru|for|until|since)\s+'
+    r'|\b(?:january|february|march|april|may|june|july|august|september|october|november|december'
+    r'|jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)\.?\s+(?:\d{1,2}(?:st|nd|rd|th)?,?\s+)?)$',
+    re.I,
+)
+_YEAR_AFTER_RE = re.compile(
+    r'^(?:[-–]\d{2,4}\b|\s+(?:january|february|march|april|may|june|july|august|september|october|november|december'
+    r'|jan|feb|mar|apr|jun|jul|aug|sep|oct|nov|dec)\b)',
     re.I,
 )
 
 
-def _is_year_match(currency: str, raw_num: str, suffix, text: str, end: int) -> bool:
-    if currency or suffix or "," in raw_num or "." in raw_num or len(raw_num) != 4:
+def _is_year_match(currency: str, raw_num: str, suffix, bps, text: str, start: int, end: int) -> bool:
+    if currency or suffix or bps or "," in raw_num or "." in raw_num or len(raw_num) != 4:
         return False
     if end < len(text) and text[end] == "%":
         return False
     val = int(raw_num)
-    return 2000 <= val <= 2099
+    if not (2000 <= val <= 2099):
+        return False
+    return bool(_YEAR_BEFORE_RE.search(text[:start]) or _YEAR_AFTER_RE.search(text[end:]))
 
 
 def _format_num(val: float) -> str:
@@ -655,13 +669,16 @@ def extract_numbers(text: str):
     """Return (numbers: set[float], years: set[int]) with normalized values."""
     nums, years = set(), set()
     for m in _NUM_RE.finditer(text):
-        currency, raw_num, suffix = m.group(1), m.group(2), m.group(3)
-        if _is_year_match(currency, raw_num, suffix, text, m.end()):
+        currency, raw_num = m.group(1), m.group(2)
+        suffix, bps = m.group(3) or m.group(4), m.group(5)
+        if _is_year_match(currency, raw_num, suffix, bps, text, m.start(), m.end()):
             years.add(int(raw_num))
             continue
         val = float(raw_num.replace(",", ""))
         if suffix:
             val *= _NUM_MULTIPLIERS[suffix.lower()]
+        if bps:
+            val /= 100.0
         nums.add(round(val, 6))
     return nums, years
 
@@ -669,12 +686,15 @@ def extract_numbers(text: str):
 def _normalize_numbers_in_text(text: str) -> str:
     """Canonicalize numeric expressions for TF-IDF and strip standalone years."""
     def repl(m):
-        currency, raw_num, suffix = m.group(1), m.group(2), m.group(3)
-        if _is_year_match(currency, raw_num, suffix, text, m.end()):
+        currency, raw_num = m.group(1), m.group(2)
+        suffix, bps = m.group(3) or m.group(4), m.group(5)
+        if _is_year_match(currency, raw_num, suffix, bps, text, m.start(), m.end()):
             return ""
         val = float(raw_num.replace(",", ""))
         if suffix:
             val *= _NUM_MULTIPLIERS[suffix.lower()]
+        if bps:
+            return f"{_format_num(round(val, 6))}basispoints"
         return _format_num(round(val, 6))
     return _NUM_RE.sub(repl, text)
 
@@ -879,7 +899,7 @@ def find_matches(poly_markets, kalshi_markets, cfg: ScanConfig, rep: Reporter) -
 # both markets' resolution rules. A pair is verified only by the strict pass.
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
-VERIFY_PROMPT_VERSION = "3"      # bump when the prompts change: it voids the cache
+VERIFY_PROMPT_VERSION = "4"      # bump when the prompts change: it voids the cache
 GROQ_ASSUMED_TPM = 6000          # until the first response reports the real limit
 GROQ_BACKOFF_BASE = 2.0          # seconds; doubles on each rate-limit retry
 GROQ_BACKOFF_MAX = 60.0
@@ -899,7 +919,7 @@ def _clip(text, limit: int) -> str:
 
 def _screen_block(i, poly, kalshi) -> str:
     return (f"Pair {i}:\n"
-            f"  Polymarket: {poly_title(poly)} (ends {(poly.get('endDate') or '?')[:10]})\n"
+            f"  Polymarket: {poly_match_text(poly)} (ends {(poly.get('endDate') or '?')[:10]})\n"
             f"  Kalshi:     {kalshi_title(kalshi)} "
             f"(closes {(kalshi.get('close_time') or '?')[:10]})")
 
@@ -908,7 +928,7 @@ def _strict_block(i, poly, kalshi) -> str:
     outcomes = poly.get("outcomes") or '["Yes", "No"]'
     lines = [
         f"Pair {i}:",
-        f"  Polymarket question: {poly_title(poly)}",
+        f"  Polymarket question: {poly_match_text(poly)}",
         f"  Polymarket outcomes: {outcomes} (the first one is the YES side)",
         f"  Polymarket end date: {(poly.get('endDate') or 'unknown')[:16]}",
         f"  Polymarket rules: {_clip(poly.get('description'), POLY_RULES_CLIP) or 'not given'}",

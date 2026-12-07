@@ -28,8 +28,8 @@ MAX_SEED_ENTRIES = 20_000
 
 # Fields that state what each market resolves on. Prices, volumes and other
 # churn are left out on purpose.
-POLY_RULE_FIELDS = ("conditionId", "question", "description", "resolutionSource",
-                    "outcomes", "endDate")
+POLY_RULE_FIELDS = ("conditionId", "question", "groupItemTitle", "description",
+                    "resolutionSource", "outcomes", "endDate")
 KALSHI_RULE_FIELDS = ("ticker", "title", "yes_sub_title", "no_sub_title",
                       "rules_primary", "rules_secondary", "close_time",
                       "can_close_early", "early_close_condition",
@@ -55,9 +55,18 @@ def _norm(value):
     return " ".join(value.split()) if isinstance(value, str) else value
 
 
+def _poly_event_title(poly: dict):
+    events = poly.get("events") or []
+    if events and isinstance(events[0], dict):
+        return _norm(events[0].get("title"))
+    return None
+
+
 def fingerprint(poly: dict, kalshi: dict, model: str, prompt_version: str) -> str:
+    p_fields = {f: _norm(poly.get(f)) for f in POLY_RULE_FIELDS}
+    p_fields["event_title"] = _poly_event_title(poly)
     payload = {
-        "p": {f: _norm(poly.get(f)) for f in POLY_RULE_FIELDS},
+        "p": p_fields,
         "k": {f: _norm(kalshi.get(f)) for f in KALSHI_RULE_FIELDS},
         "model": model, "prompt": prompt_version,
     }
