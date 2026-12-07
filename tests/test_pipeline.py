@@ -129,9 +129,25 @@ class DepthPricingTests(unittest.TestCase):
         self.assertTrue(q["executable"])
 
     def test_sub_one_contract_depth_is_not_executable(self):
-        q = self.quote([(0.40, 0.8)], [(0.50, 100)])
-        self.assertIsNone(q["max_contracts"])
-        self.assertFalse(q["executable"])
+        for p_lvl, k_lvl in (([(0.40, 0.8)], [(0.50, 100)]),
+                             ([(0.40, 100)], [(0.50, 0.6)])):
+            q = self.quote(p_lvl, k_lvl)
+            self.assertIsNone(q["max_contracts"])
+            self.assertFalse(q["executable"])
+            self.assertTrue(q["below_one_contract"])
+            self.assertEqual(quote_state(q, ScanConfig()), "small")
+
+    def test_sub_one_contract_depth_is_counted_as_small_not_fee_killed(self):
+        poly, kalshi = poly_market(), kalshi_market()
+        pob = {0: make_book(yes=[(0.40, 0.8)], no=[(0.99, 100)])}
+        kob = {0: make_book(yes=[(0.99, 100)], no=[(0.50, 100)])}
+        logs = []
+        arbs = find_arbitrage([(poly, kalshi, set(), 0.9)], [poly], [kalshi],
+                              pob, kob, ScanConfig(), Reporter(on_log=logs.append))
+        self.assertEqual(arbs, [])
+        joined = "\n".join(logs)
+        self.assertNotIn("fees wiped out", joined)
+        self.assertIn("minimum order size", joined)
 
     def test_polymarket_one_dollar_minimum_notional_enforced(self):
         # 5 shares @ 10¢ = $0.50 notional (meets orderMinSize=5 but < $1.00).

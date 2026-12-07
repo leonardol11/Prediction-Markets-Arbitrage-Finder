@@ -1294,6 +1294,7 @@ def _direction_quote(poly, kalshi, p_side, p_levels, k_side, k_levels):
 
     int_size = int(math.floor(sum(q for q, _p, _k in raw_fills) + SIZE_EPS))
     fills = _trim_fills(raw_fills, int_size)
+    below_one = bool(raw_fills) and not fills
 
     (p_best, p_best_size), (k_best, k_best_size) = p_levels[0], k_levels[0]
     if fills:
@@ -1301,8 +1302,13 @@ def _direction_quote(poly, kalshi, p_side, p_levels, k_side, k_levels):
         p_fills = [(q, p) for q, p, _k in fills]
         k_fills = [(q, k) for q, _p, k in fills]
         levels = len({p for _q, p, _k in fills}) + len({k for _q, _p, k in fills}) - 1
+    elif below_one:             # profitable depth exists, but < 1 whole contract
+        size = sum(q for q, _p, _k in raw_fills)
+        p_fills = [(q, p) for q, p, _k in raw_fills]
+        k_fills = [(q, k) for q, _p, k in raw_fills]
+        levels = 0
     else:                       # nothing fills at a profit: quote the best asks
-        size = max(1, int(math.floor(min(p_best_size, k_best_size) + SIZE_EPS))) or FEE_QUOTE_SIZE
+        size = int(math.floor(min(p_best_size, k_best_size) + SIZE_EPS)) or FEE_QUOTE_SIZE
         p_fills, k_fills, levels = [(size, p_best)], [(size, k_best)], 0
 
     p_fee = order_fee("Polymarket", poly, p_fills)
@@ -1334,6 +1340,7 @@ def _direction_quote(poly, kalshi, p_side, p_levels, k_side, k_levels):
         "max_contracts": size if fills else None,
         "max_profit": margin * size if fills else None,
         "min_size": min_size,
+        "below_one_contract": below_one,
         # Fillable at a profit, whole contracts, and above Polymarket's minimums.
         "executable": (bool(fills) and margin > 0
                        and size + SIZE_EPS >= min_size
@@ -1369,7 +1376,7 @@ def quote_state(quote, cfg: ScanConfig) -> str:
     """Where a priced pair stands: 'live', 'stale', 'small', 'near' or 'none'."""
     if quote is None:
         return "unpriced"
-    if quote["margin"] > 0 and quote["max_contracts"]:
+    if quote["margin"] > 0 and (quote["max_contracts"] or quote.get("below_one_contract")):
         if quote["stale"]:
             return "stale"
         if not quote["executable"]:
@@ -1401,7 +1408,7 @@ def find_arbitrage(matches, poly_markets, kalshi_markets,
                                  cfg, now):
             if quote["top_gross"] <= 0:
                 continue
-            if quote["margin"] <= 0 or not quote["max_contracts"]:
+            if quote["margin"] <= 0 or (not quote["max_contracts"] and not quote.get("below_one_contract")):
                 fee_killed += 1
                 continue
             if quote["stale"]:
