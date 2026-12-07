@@ -69,7 +69,7 @@ def groq(decide, log=None):
     return post
 
 
-YES = {"match": True, "confidence": 0.9, "shared_keywords": ["event"]}
+YES = {"match": True, "polarity": 1, "confidence": 0.9, "shared_keywords": ["event"]}
 NO = {"match": False, "confidence": 0.1}
 
 
@@ -450,7 +450,7 @@ class ScanFlowTests(unittest.TestCase):
         self.assertEqual((res.verified, res.arbs, res.pair_status), ([], [], {}))
 
     def test_low_confidence_match_is_not_verified(self):
-        self.decide = lambda *_: {"match": True, "confidence": 0.4}
+        self.decide = lambda *_: {"match": True, "polarity": 1, "confidence": 0.4}
         res = self.scan()
         self.assertEqual((res.verified, res.arbs), ([], []))
 

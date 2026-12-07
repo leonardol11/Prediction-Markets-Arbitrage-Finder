@@ -173,6 +173,63 @@ class LlmJsonModeAndValidationTests(unittest.TestCase):
         self.assertEqual(seen_payloads[0].get("response_format"), {"type": "json_object"})
         self.assertNotIn("response_format", seen_payloads[1])
 
+    def test_strict_match_missing_polarity_fails_closed_and_produces_no_arb(self):
+        poly = poly_market(question="Will Team A win?")
+        kalshi = kalshi_market(title="Will Team B win?")
+        pbook = make_book(yes=[(0.42, 100)], no=[(0.42, 100)])
+        kbook = make_book(yes=[(0.48, 100)], no=[(0.48, 100)])
+
+        def fake_post(_url, headers=None, json=None, timeout=None):
+            return FakeResponse(200, {
+                "choices": [{"message": {"content": '{"results": ['
+                    '{"pair_index": 0, "match": true, "confidence": 0.95}]}'}}],
+                "usage": {"total_tokens": 100},
+            })
+
+        with patch("matcher.core.fetch_poly_markets", return_value=[poly]), \
+             patch("matcher.core.fetch_kalshi_markets", return_value=[kalshi]), \
+             patch("matcher.core.find_matches", return_value=[(poly, kalshi, {"team"}, 0.9)]), \
+             patch("matcher.core.fetch_all_orderbooks",
+                   return_value=({0: pbook}, {0: kbook})), \
+             patch("matcher.core.fetch_kalshi_series_fees", return_value={}), \
+             patch("matcher.core.requests.post", side_effect=fake_post):
+            res = run_scan(ScanConfig(groq_api_key="test-key", use_llm=True,
+                                      use_verify_cache=False), QUIET)
+        self.assertEqual(res.verified, [])
+        self.assertEqual(res.arbs, [])
+        self.assertEqual(res.pair_status, {})
+
+    def test_json_validate_failed_falls_back_and_remembers_across_batches(self):
+        p1, k1 = poly_market("p1", "Team A wins?"), kalshi_market("K1", "Team B wins?")
+        p2, k2 = poly_market("p2", "Team C wins?"), kalshi_market("K2", "Team D wins?")
+        cfg = ScanConfig(groq_api_key="test-key", use_llm=True,
+                         groq_batch_size=1, llm_budget_seconds=10)
+        seen_payloads = []
+
+        def fake_post(_url, headers=None, json=None, timeout=None):
+            seen_payloads.append(dict(json))
+            if len(seen_payloads) == 1:
+                body = {"error": {"code": "json_validate_failed",
+                                  "message": "Failed to generate JSON. Please adjust your prompt."}}
+                return FakeResponse(400, body)
+            return FakeResponse(200, {
+                "choices": [{"message": {"content": '{"results": ['
+                    '{"pair_index": 0, "match": true, "polarity": 1, '
+                    '"confidence": 0.95, "reason": "Same criteria."}]}'}}],
+                "usage": {"total_tokens": 100},
+            })
+
+        with patch("matcher.core.requests.post", side_effect=fake_post):
+            verdicts = verify_matches_with_llm(
+                [(p1, k1, {"team"}, 0.9), (p2, k2, {"team"}, 0.9)], [], cfg, QUIET)
+        self.assertEqual(len(verdicts), 2)
+        self.assertTrue(all(v["match"] and v["polarity"] == 1 for v in verdicts.values()))
+        # First attempt sent response_format; retry and second batch both skipped it.
+        self.assertEqual(len(seen_payloads), 3)
+        self.assertEqual(seen_payloads[0].get("response_format"), {"type": "json_object"})
+        self.assertNotIn("response_format", seen_payloads[1])
+        self.assertNotIn("response_format", seen_payloads[2])
+
 
 class StatelessInvertedRefreshTests(unittest.TestCase):
     def test_scan_to_refresh_preserves_inverted_polarity_and_reason(self):

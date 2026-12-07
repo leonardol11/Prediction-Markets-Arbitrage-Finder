@@ -1055,6 +1055,7 @@ class _GroqLimiter:
         self.rate_limited = 0
         self.tokens_used = 0
         self._scale = 1.2            # actual / estimated cost, learned from replies
+        self.json_mode = True        # disabled for the rest of the scan on a JSON-mode 400
 
     def _balance(self, now):
         return min(self.limit, self._tokens + (now - self._stamp) * self.limit / 60.0)
@@ -1121,13 +1122,13 @@ def _groq_json(prompt: str, cost: int, cfg: ScanConfig, rep: Reporter,
     None means "no answer". Callers must leave those pairs unverified; a
     timeout, an error or a rate limit is never read as a match.
     """
-    use_json_mode = True
     for attempt in range(max_attempts):
         reserved = limiter.acquire(cost, rep, deadline)
         if not reserved:
             return None
         backoff = min(GROQ_BACKOFF_MAX, GROQ_BACKOFF_BASE * 2 ** attempt)
         backoff += random.uniform(0, backoff * 0.25)          # jitter
+        use_json_mode = limiter.json_mode
         payload = {"model": cfg.groq_model, "temperature": 0,
                    "reasoning_effort": "low", "include_reasoning": False,
                    "messages": [{"role": "user", "content": prompt}]}
@@ -1176,10 +1177,12 @@ def _groq_json(prompt: str, cost: int, cfg: ScanConfig, rep: Reporter,
             if attempt < max_attempts - 1:
                 _sleep(rep, backoff)
             continue
-        if r.status_code == 400 and use_json_mode and (
-                "response_format" in (r.text or "").lower()
-                or "json_object" in (r.text or "").lower()):
-            use_json_mode = False
+        err_text = (r.text or "").lower()
+        if r.status_code == 400 and use_json_mode and any(
+                tok in err_text for tok in (
+                    "response_format", "json_object",
+                    "json_validate_failed", "failed to generate json")):
+            limiter.json_mode = False
             continue
         if r.status_code >= 400:
             rep.log(f"    ⚠ Groq rejected the request (HTTP {r.status_code}): "
@@ -1230,7 +1233,7 @@ def _judge(pairs, strict: bool, cfg: ScanConfig, rep: Reporter,
         return {}
     block = _strict_block if strict else _screen_block
     template = _STRICT_PROMPT if strict else _SCREEN_PROMPT
-    per_pair_out = 130 if strict else 60        # answer plus the model's reasoning
+    per_pair_out = 170 if strict else 60        # answer, reason, and the model's reasoning
     batches = _batches(pairs, block, template,
                        max(1, cfg.groq_batch_size) if strict else SCREEN_BATCH_PAIRS,
                        cfg.groq_batch_tokens, per_pair_out)
@@ -1247,7 +1250,7 @@ def _judge(pairs, strict: bool, cfg: ScanConfig, rep: Reporter,
             idx, match = row.get("pair_index"), row.get("match")
             if type(idx) is not int or not 0 <= idx < len(batch) or type(match) is not bool:
                 continue
-            pol = row.get("polarity", 1)
+            pol = row.get("polarity") if (strict and match) else row.get("polarity", 1)
             if type(pol) is not int or pol not in (1, -1):
                 continue
             p, k = batch[idx][0], batch[idx][1]
