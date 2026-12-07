@@ -554,7 +554,6 @@ STOPWORDS = {
     "july", "august", "september", "october", "november", "december",
     "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
     "monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",
-    "2024", "2025", "2026", "2027",
     "above", "below", "least", "most", "per", "end", "date",
     "us", "st", "nd", "rd", "th", "say", "said", "says",
 }
@@ -598,6 +597,10 @@ _SYNONYM_SUBS = [
     (re.compile(r'\bpayrolls\b', re.I), 'payroll'),
     (re.compile(r'\brecessions?\b', re.I), 'recession'),
     (re.compile(r'\bdeficits?\b', re.I), 'deficit'),
+    (re.compile(r'\bbitcoin\b', re.I), 'btc'),
+    (re.compile(r'\bethereum\b', re.I), 'eth'),
+    (re.compile(r'\bsolana\b', re.I), 'sol'),
+    (re.compile(r'\bdogecoin\b', re.I), 'doge'),
 ]
 
 _RATE_CONTEXT = re.compile(
@@ -619,10 +622,68 @@ def _apply_rate_synonyms(text: str) -> str:
     return text
 
 
+_NUM_MULTIPLIERS = {
+    "k": 1e3, "thousand": 1e3,
+    "m": 1e6, "million": 1e6,
+    "b": 1e9, "billion": 1e9,
+    "t": 1e12, "trillion": 1e12,
+}
+_NUM_RE = re.compile(
+    r'(?<![A-Za-z0-9.])(\$?)(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)'
+    r'(?:\s*(k|m|b|t|thousand|million|billion|trillion)(?![A-Za-z0-9]))?'
+    r'(?=(?:%|bps\b|\s|[^A-Za-z0-9]|$))',
+    re.I,
+)
+
+
+def _is_year_match(currency: str, raw_num: str, suffix, text: str, end: int) -> bool:
+    if currency or suffix or "," in raw_num or "." in raw_num or len(raw_num) != 4:
+        return False
+    if end < len(text) and text[end] == "%":
+        return False
+    val = int(raw_num)
+    return 2000 <= val <= 2099
+
+
+def _format_num(val: float) -> str:
+    if abs(val - round(val)) < 1e-9:
+        return str(int(round(val)))
+    return f"{val:.6f}".rstrip("0").rstrip(".")
+
+
+def extract_numbers(text: str):
+    """Return (numbers: set[float], years: set[int]) with normalized values."""
+    nums, years = set(), set()
+    for m in _NUM_RE.finditer(text):
+        currency, raw_num, suffix = m.group(1), m.group(2), m.group(3)
+        if _is_year_match(currency, raw_num, suffix, text, m.end()):
+            years.add(int(raw_num))
+            continue
+        val = float(raw_num.replace(",", ""))
+        if suffix:
+            val *= _NUM_MULTIPLIERS[suffix.lower()]
+        nums.add(round(val, 6))
+    return nums, years
+
+
+def _normalize_numbers_in_text(text: str) -> str:
+    """Canonicalize numeric expressions for TF-IDF and strip standalone years."""
+    def repl(m):
+        currency, raw_num, suffix = m.group(1), m.group(2), m.group(3)
+        if _is_year_match(currency, raw_num, suffix, text, m.end()):
+            return ""
+        val = float(raw_num.replace(",", ""))
+        if suffix:
+            val *= _NUM_MULTIPLIERS[suffix.lower()]
+        return _format_num(round(val, 6))
+    return _NUM_RE.sub(repl, text)
+
+
 def normalize_for_matching(text: str) -> str:
     for pat, rep in _SYNONYM_SUBS:
         text = pat.sub(rep, text)
-    return _apply_rate_synonyms(text)
+    text = _apply_rate_synonyms(text)
+    return _normalize_numbers_in_text(text)
 
 
 def tokenize(text: str) -> list:
@@ -696,8 +757,10 @@ def _sets_clash(a: set, b: set) -> bool:
 
 
 def numbers_compatible(a: str, b: str) -> bool:
-    a_nums = set(re.findall(r'\d+', a))
-    b_nums = set(re.findall(r'\d+', b))
+    a_nums, a_years = extract_numbers(a)
+    b_nums, b_years = extract_numbers(b)
+    if a_years and b_years and not (a_years & b_years):
+        return False
     if a_nums and b_nums and not (a_nums & b_nums):
         return False
     if a_nums & b_nums:
@@ -724,6 +787,19 @@ def poly_title(market: dict) -> str:
     return market.get("question") or market.get("title") or ""
 
 
+def poly_match_text(market: dict) -> str:
+    """Polymarket text used for matching, enriched with group/event context when terse."""
+    title = poly_title(market)
+    group = (market.get("groupItemTitle") or "").strip()
+    if group and group.lower() not in title.lower():
+        title = f"{title} [{group}]" if title else group
+    events = market.get("events") or []
+    ev_title = (events[0].get("title") or "").strip() if events and isinstance(events[0], dict) else ""
+    if ev_title and ev_title.lower() not in title.lower() and len(title.split()) <= 5:
+        title = f"{ev_title} [{title}]" if title else ev_title
+    return title
+
+
 # ─────────────────────────────── TF-IDF matching ──────────────────────────────
 
 def find_matches(poly_markets, kalshi_markets, cfg: ScanConfig, rep: Reporter) -> list:
@@ -731,7 +807,7 @@ def find_matches(poly_markets, kalshi_markets, cfg: ScanConfig, rep: Reporter) -
         rep.log("  Nothing to match (one side is empty)")
         return []
 
-    poly_texts = [poly_title(m) for m in poly_markets]
+    poly_texts = [poly_match_text(m) for m in poly_markets]
     kalshi_texts = [kalshi_title(m) for m in kalshi_markets]
 
     rep.log(f"  Building TF-IDF matrix ({len(poly_texts):,} × {len(kalshi_texts):,})…")
@@ -747,8 +823,10 @@ def find_matches(poly_markets, kalshi_markets, cfg: ScanConfig, rep: Reporter) -
     rep.check_cancelled()
 
     rep.log("  Filtering on numbers, months, entities, dates, Jaccard…")
-    poly_tok = [set(tokenize(t)) for t in poly_texts]
-    kalshi_tok = [set(tokenize(t)) for t in kalshi_texts]
+    poly_norm = all_norm[:len(poly_texts)]
+    kalshi_norm = all_norm[len(poly_texts):]
+    poly_tok = [set(tokenize(t)) for t in poly_norm]
+    kalshi_tok = [set(tokenize(t)) for t in kalshi_norm]
     poly_ent = [extract_entities(t) for t in poly_texts]
     kalshi_ent = [extract_entities(t) for t in kalshi_texts]
     poly_dates = [_parse_iso(m.get("endDate") or m.get("end_date_iso"))
