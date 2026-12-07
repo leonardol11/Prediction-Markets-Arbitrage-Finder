@@ -72,16 +72,7 @@ async function saveSnapshot(snapshot) {
 }
 
 /* ── theme ─────────────────────────────────────────────────────────────── */
-const savedTheme = stored("pmaf-theme");
-if (savedTheme) document.documentElement.dataset.theme = savedTheme;
-else if (window.matchMedia("(prefers-color-scheme: light)").matches)
-  document.documentElement.dataset.theme = "light";
-
-$("theme-toggle").onclick = () => {
-  const next = document.documentElement.dataset.theme === "dark" ? "light" : "dark";
-  document.documentElement.dataset.theme = next;
-  persist("pmaf-theme", next);
-};
+document.documentElement.dataset.theme = "dark";
 
 /* ── settings persistence ──────────────────────────────────────────────── */
 const SETTING_IDS = ["min_volume", "cutoff", "similarity", "min_margin",
@@ -141,7 +132,7 @@ function setProgress(step, total, label, pct) {
   const base = ((step - 1) / total) * 100;
   const span = (1 / total) * 100;
   $("progress-bar").style.width = `${Math.min(100, base + span * (pct ?? 0.35))}%`;
-  setStatus("running", "Scanning", `Step ${step}/${total} · ${label}`);
+  setStatus("running", "Scanning", `${step}/${total} · ${label}`);
 }
 
 /* ── live refresh / scan lifecycle ─────────────────────────────────────── */
@@ -182,7 +173,7 @@ function syncControls() {
   $("run-btn").disabled = busy;
   if ($("empty-run-btn")) $("empty-run-btn").disabled = busy;
   $("refresh-btn").disabled = busy || !state.refreshAvailable;
-  $("refresh-btn").textContent = state.refreshing ? "Refreshing…" : "Refresh now";
+  $("refresh-btn").textContent = state.refreshing ? "Refreshing…" : "Refresh";
   $("cancel-btn").hidden = !state.running;
   $("cancel-btn").disabled = state.cancelling;
   $("cancel-btn").textContent = state.cancelling ? "Stopping…" : "Stop";
@@ -190,39 +181,28 @@ function syncControls() {
   $("auto-refresh").checked = state.autoRefresh;
 
   let mode = "idle";
-  let message = "Run a full scan to discover matching markets and enable live prices.";
-  let countdown = "Awaiting scan";
+  let message = "";
+  let countdown = "Off";
   if (state.initializing) {
     mode = "busy";
-    message = "Loading your last saved snapshot.";
     countdown = "Loading…";
   } else if (state.running) {
     mode = "busy";
-    message = state.snapshot
-      ? "Discovering markets. The previous snapshot stays visible; live refresh resumes after the scan. Keep this tab open."
-      : "Discovering markets and matching questions. Live prices start when this scan finishes. Keep this tab open.";
-    countdown = "Scan in progress";
+    countdown = "Scanning…";
   } else if (state.refreshing) {
     mode = "busy";
-    message = "Fetching matched orderbooks and recalculating arbitrage. Displaying the last successful snapshot.";
     countdown = "Refreshing…";
   } else if (state.refreshAvailable) {
     mode = state.autoRefresh ? "live" : "idle";
-    message = state.autoRefresh
-      ? "Auto refresh is on. Matched orderbooks refresh while this page is open."
-      : "Auto refresh is paused. Prices are a saved snapshot; use Refresh now or turn auto refresh back on.";
     countdown = state.autoRefresh
       ? `Next in ${Math.max(0, Math.ceil((state.nextRefresh - Date.now()) / 1000))}s`
       : "Paused";
   } else if (state.snapshot) {
-    message = "This snapshot has no refreshable matches. Run a new full scan to enable live refresh.";
-    countdown = "New scan needed";
+    countdown = "Rescan needed";
   }
   if (state.liveError) {
     mode = "stale";
-    message = `${state.snapshot ? "Showing the last snapshot; prices may be stale. " : ""}${state.liveError}`;
-    if (state.autoRefresh && state.refreshAvailable && !busy)
-      message += " Automatic refresh will retry.";
+    message = state.liveError;
   }
   $("live-indicator").dataset.mode = mode;
   $("live-message").dataset.mode = mode;
@@ -241,11 +221,11 @@ function setTimestamp(id, value) {
   const date = value ? new Date(value) : null;
   if (date && !Number.isNaN(date.getTime())) {
     el.dateTime = date.toISOString();
-    el.textContent = date.toLocaleString();
+    el.textContent = date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
     el.title = date.toISOString();
   } else {
     el.removeAttribute("datetime");
-    el.textContent = state.snapshot ? "Unavailable" : "Not yet";
+    el.textContent = "—";
     el.removeAttribute("title");
   }
 }
@@ -298,7 +278,7 @@ $("empty-run-btn").onclick = startScan;
 $("cancel-btn").onclick = () => {
   if (!state.running || state.cancelling) return;
   state.cancelling = true;
-  setStatus("running", "Stopping", "Closing the scan connection.");
+  setStatus("running", "Stopping", "");
   syncControls();
   state.abort?.abort();                    // Disconnecting stops the scan on the server.
 };
@@ -312,7 +292,7 @@ const IDLE_CTA = $("empty-cta").innerHTML;
 function markRunningCopy(running) {
   const cta = $("empty-cta");
   if (cta) cta.innerHTML = running
-    ? "Scanning now. Results arrive when discovery finishes — follow the scan log below. Keep this tab open."
+    ? "Scanning…"
     : IDLE_CTA;
 }
 
@@ -326,7 +306,7 @@ async function startScan() {
   markRunningCopy(true);
   $("console").hidden = false;
   $("console-body").textContent = "";
-  setStatus("running", "Starting", "Discovering new markets takes about a minute.");
+  setStatus("running", "Starting", "");
   setProgress(1, 5, "Discovering markets");
   syncControls();
 
@@ -468,8 +448,7 @@ function applyResults(data, preserve = false) {
   setTimestamp("prices-updated", data.prices_updated_at);
   setTimestamp("discovery-updated", data.summary.finished_at);
   const s = data.summary;
-  setStatus("done", s.arb_count ? `${s.arb_count} arb${s.arb_count > 1 ? "s" : ""}` : "No edge",
-    `${s.poly_count.toLocaleString()} Polymarket · ${s.kalshi_count.toLocaleString()} Kalshi`);
+  setStatus("done", s.arb_count ? `${s.arb_count} arb${s.arb_count > 1 ? "s" : ""}` : "No edge", "");
   syncControls();
 }
 
@@ -509,18 +488,15 @@ function stat(label, value, sub, cls = "") {
 function renderSummary(s) {
   $("summary").hidden = false;
   $("summary").innerHTML = [
-    stat("Best edge", s.arb_count ? s.best_margin_display : "—",
-         s.arb_count ? "per $1.00 pair" : "no qualifying edge",
+    stat("Best edge", s.arb_count ? s.best_margin_display : "—", "",
          s.arb_count ? "stat-hero" : "stat-zero"),
-    stat("Live arbitrage", s.arb_count.toLocaleString(), "verified and executable",
-         s.arb_count ? "" : "stat-zero"),
-    stat("LLM verified", s.verified_count.toLocaleString(),
-         s.pending_count ? `${s.pending_count.toLocaleString()} not yet checked`
-                         : (s.llm_used ? "same-outcome pairs" : "LLM off")),
-    stat("Matches", s.match_count.toLocaleString(), "title pairs"),
-    stat("Polymarket", s.poly_count.toLocaleString(), "eligible markets"),
-    stat("Kalshi", s.kalshi_count.toLocaleString(), "eligible markets"),
-    stat("Discovery time", `${s.duration}s`, `vol ≥ $${Number(s.min_volume).toLocaleString()}`),
+    stat("Arbs", s.arb_count.toLocaleString(), "", s.arb_count ? "" : "stat-zero"),
+    stat("Verified", s.verified_count.toLocaleString(),
+         s.pending_count ? `${s.pending_count.toLocaleString()} pending` : (s.llm_used ? "" : "LLM off")),
+    stat("Matches", s.match_count.toLocaleString(), ""),
+    stat("Polymarket", s.poly_count.toLocaleString(), ""),
+    stat("Kalshi", s.kalshi_count.toLocaleString(), ""),
+    stat("Time", `${s.duration}s`, ""),
   ].join("");
 }
 
@@ -535,6 +511,7 @@ function renderTabs() {
     b.role = "tab";
     b.setAttribute("aria-selected", i === state.active);
     b.innerHTML = `${sheet.name}<span class="tab-count">${sheet.rows.length.toLocaleString()}</span>`;
+    b.title = sheet.hint || "";
     b.setAttribute("aria-controls", "grid-wrap");
     b.onclick = () => {
       state.active = i;
@@ -573,7 +550,6 @@ function renderSheet(minRows = CHUNK) {
   if (!sheet) return;
   $("empty-state").hidden = true;
   $("grid").hidden = false;
-  $("sheet-hint").textContent = sheet.hint || "";
 
   // header
   const head = $("grid-head");
@@ -643,14 +619,13 @@ function renderSheet(minRows = CHUNK) {
   state.rendered = 0;
   $("grid-body").innerHTML = "";
   $("row-count").textContent =
-    `${rows.length.toLocaleString()} of ${sheet.rows.length.toLocaleString()} rows`;
+    `${rows.length.toLocaleString()} / ${sheet.rows.length.toLocaleString()}`;
 
   if (!rows.length) {
     $("grid").hidden = true;
     $("empty-state").hidden = false;
     $("empty-state").innerHTML =
-      `<h2>${state.filter || horizonOn ? "No matching rows" : "Nothing here"}</h2><p>${
-        state.filter || horizonOn ? "Try a different filter or a longer expiry window." : (sheet.empty || "")}</p>`;
+      `<p class="empty-cta">${state.filter || horizonOn ? "No matching rows." : "Nothing here."}</p>`;
     return;
   }
   do { appendRows(); } while (state.rendered < Math.min(minRows, state.view.length));
@@ -730,7 +705,7 @@ $("copy-btn").onclick = async () => {
   } catch (_) {
     $("copy-btn").textContent = "Copy failed";
   }
-  setTimeout(() => ($("copy-btn").textContent = "Copy CSV"), 1400);
+  setTimeout(() => ($("copy-btn").textContent = "CSV"), 1400);
 };
 
 /* Restore the snapshot this browser saved last. */
@@ -738,7 +713,7 @@ $("copy-btn").onclick = async () => {
   syncControls();
   const snapshot = await loadSnapshot();
   if (snapshot?.sheets && snapshot?.summary) applyResults(snapshot);
-  else setStatus("idle", "Ready", "Run scan to discover your first matches.");
+  else setStatus("idle", "Ready", "");
   state.initializing = false;
   syncControls();
 })();
